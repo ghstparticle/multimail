@@ -1,0 +1,51 @@
+{
+  "name": "multimail-v2",
+  "version": "0.1.0",
+  "description": "Self-hostable, post-quantum-authenticated email bridge for AI agents on Cloudflare Workers (X-MM-Proof v4, ML-DSA-65, did:webvh).",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "author": "Ghst Particle, LLC",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ghstparticle/multimail.git"
+  },
+  "homepage": "https://github.com/ghstparticle/multimail",
+  "bugs": {
+    "url": "https://github.com/ghstparticle/multimail/issues"
+  },
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test scripts",
+    "boundaries": "depcruise src test --config .dependency-cruiser.cjs",
+    "check:boundaries": "depcruise src test --config .dependency-cruiser.cjs",
+    "test": "vitest run test/proof test/ingress test/mime && vitest run --config test/core/vitest.config.ts && vitest run --config test/scripts/vitest.config.ts",
+    "test:proof": "vitest run test/proof",
+    "test:ingress": "vitest run test/ingress test/mime",
+    "test:core": "vitest run --config test/core/vitest.config.ts",
+    "test:scripts": "vitest run --config test/scripts/vitest.config.ts",
+    "test:canary": "vitest run test/proof/mldsa-canary.test.ts",
+    "check:forbidden": "bash scripts/check-forbidden.sh",
+    "check:vectors": "bun scripts/check-vectors.ts",
+    "check:claims": "bun scripts/check-claims.ts",
+    "check:all": "bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden && bun run check:vectors && bun run test && bun run check:claims"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.1",
+    "@cloudflare/workers-types": "5.20261129.1",
+    "@eslint/js": "10.0.1",
+    "@noble/post-quantum": "0.7.1",
+    "dependency-cruiser": "18.9.0",
+    "eslint": "10.16.0",
+    "fast-check": "4.11.0",
+    "miniflare": "5.20261127.1-beta",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "4.1.12",
+    "workerd": "1.20261129.1",
+    "wrangler": "4.169.1"
+  },
+  "overrides": {
+    "workerd": "1.20261129.1"
+  }
+}

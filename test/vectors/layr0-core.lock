@@ -1,0 +1,12 @@
+{
+  "repo": "ghstparticle/layr0-core",
+  "ref": "origin/main",
+  "commit": "c5d3978d39347189911e540ff9df8fdd19b4b9f1",
+  "source_dir": "sdk/tests/vectors/mm_proof",
+  "files": {
+    "mm_body_v1.json": "c41de5f2838f42a223e43ecc65481fd66c5da8a36f9a2fbc166c98ea3fbe2aab",
+    "subject_decode.json": "af757d39b5433fb8323a72c82f01405d7833788453053e4542947bc026b82f46",
+    "v4_negative.json": "166d722282491781d189353d710943ff091ccf0ec850a80a41cea15aa793e13f",
+    "v4_valid.json": "c4cbcddfe8177fd1f8e3705599eec153f44f172346fd634d1d41ec827c039945"
+  }
+}

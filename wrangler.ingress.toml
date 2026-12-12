@@ -1,0 +1,42 @@
+# MultiMail v2 Ingress Worker (`mmv2-ingress`)
+# Email-only isolate: ZERO secrets, ZERO signing keys, ZERO `send_email` binding,
+# ZERO HTTP routes (`workers_dev = false`).
+
+name = "mmv2-ingress"
+main = "src/ingress/worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["webcrypto_modern_algorithms", "global_fetch_strictly_public"]
+workers_dev = false
+
+[vars]
+DIRECTORY_URL = "https://directory.layr0.dev"
+TRUSTED_SERVICE_DIDS = ""
+# Trusted root DIDs for X-MM-Proof v4 UCAN delegations (includes accepted agent DIDs for self-delegation).
+TRUSTED_DELEGATION_ROOTS = ""
+# Dedicated fail-closed allowlist of trusted human-owner root did:webvh DIDs used EXCLUSIVELY
+# to verify layr0-delegation-v1 (X-MM-Delegation*) and layr0-approval-v1 (X-MM-Approval*) headers.
+# Empty = fail-closed (no owner delegation or approval will verify). NEVER reuse agent DIDs here.
+TRUSTED_OWNER_ROOTS = ""
+# Fail-closed allowlist: empty rejects all recipients (550 5.1.1 unknown mailbox).
+# Populate with comma-separated routed mailbox addresses before enabling Email Routing.
+ALLOWED_MAILBOXES = ""
+
+[[durable_objects.bindings]]
+name = "MAILBOX_DO"
+class_name = "MailboxDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MailboxDO"]
+
+[[r2_buckets]]
+binding = "RAW_BUCKET"
+bucket_name = "mmv2-raw"
+
+[[r2_buckets]]
+binding = "QUARANTINE_BUCKET"
+bucket_name = "mmv2-quarantine"
+
+[[queues.producers]]
+binding = "INGRESS_QUEUE"
+queue = "mmv2-ingress"

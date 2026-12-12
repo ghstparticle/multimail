@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Lint, workerd ML-DSA-65 Canary & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck (strict)
+        run: bun run typecheck
+
+      - name: Lint (zero any, !, as outside brand.ts)
+        run: bun run lint
+
+      - name: Forbidden pattern gate (zero Postmark / API-key / noble-in-src)
+        run: bun run check:forbidden
+
+      - name: Verify pinned layr0-core golden vector SHA-256 lock
+        run: bun run check:vectors
+
+      - name: workerd ML-DSA-65 native WebCrypto canary
+        run: bun run test:canary
+
+      - name: Full unit, negative, and property test suite (real workerd)
+        run: bun run test
+
+      - name: Verify Lean CLAIMS.md theorem-to-test cross-links
+        run: bun run check:claims

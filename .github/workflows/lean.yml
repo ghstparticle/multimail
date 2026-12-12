@@ -1,0 +1,47 @@
+name: Lean 4 Proofs & Kernel Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lean-audit:
+    name: Build MultiMailV2 & Verify Standard Axioms Only
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install elan & pinned Lean toolchain
+        run: |
+          TOOLCHAIN="$(cat lean/lean-toolchain | tr -d '[:space:]')"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 library
+        working-directory: lean
+        run: |
+          lean --version
+          lake build
+
+      - name: Run KernelAudit (zero sorry, zero native_decide, standard axioms only)
+        working-directory: lean
+        run: lake env lean KernelAudit.lean
+
+      - name: Verify 96-row SendGate decision table matches Lean #eval output byte-for-byte
+        working-directory: lean
+        run: |
+          lake env lean PrintSendGateTable.lean > /tmp/send-gate-table.json
+          diff -u generated/send-gate-table.json /tmp/send-gate-table.json
+
+      - name: Belt-and-suspenders textual sorry / axiom grep check
+        working-directory: lean
+        run: |
+          if grep -RInE '\bsorry\b|\badmit\b|\bnative_decide\b|^axiom ' MultiMailV2/; then
+            echo "ERROR: Forbidden sorry/admit/native_decide/axiom found in MultiMailV2/" >&2
+            exit 1
+          fi

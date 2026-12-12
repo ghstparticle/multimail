@@ -1,0 +1,20 @@
+MultiMail v2 — multimail
+Copyright (C) 2026 Ghst Particle, LLC
+
+This project is dual-licensed under either of:
+
+- Apache License, Version 2.0 (LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license (LICENSE-MIT or http://opensource.org/licenses/MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.
+
+Third-party material:
+
+- test/vectors/*.json are golden test vectors copied byte-for-byte from
+  layr0-core (https://github.com/ghstparticle/layr0-core) at the commit pinned in
+  test/vectors/layr0-core.lock. layr0-core is likewise dual-licensed under
+  MIT OR Apache-2.0 by Ghst Particle, LLC.

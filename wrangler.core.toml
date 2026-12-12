@@ -1,0 +1,65 @@
+name = "mmv2-core"
+main = "src/core/worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["webcrypto_modern_algorithms", "global_fetch_strictly_public"]
+workers_dev = false
+
+# Custom domain routes (TLS 1.3 + X25519MLKEM768 zone policy; never *.workers.dev)
+routes = [
+  { pattern = "api.agents.multimail.dev", custom_domain = true },
+  { pattern = "mta-sts.agents.multimail.dev", custom_domain = true }
+]
+
+# Non-secret service configuration.
+# Worker secrets configured via `wrangler secret put` (NEVER committed to git):
+# - SERVICE_MLDSA_SEED    (32-byte FIPS 204 ML-DSA-65 private seed for X-MM-Proof service claims)
+# - APPROVAL_HMAC_SECRET  (>=32-byte HMAC-SHA-256 secret for short-TTL approval links)
+[vars]
+SERVICE_DID = ""
+TRUSTED_DELEGATION_ROOTS = ""
+V2_MAIL_DOMAIN = "agents.multimail.dev"
+APPROVAL_BASE_URL = "https://api.agents.multimail.dev"
+SYSTEM_MAIL_FROM = "system@agents.multimail.dev"
+MTA_STS_MODE = "testing"
+MTA_STS_MAX_AGE = "86400"
+
+[[durable_objects.bindings]]
+name = "AGENT_DO"
+class_name = "AgentDO"
+
+[[durable_objects.bindings]]
+name = "MAILBOX_DO"
+class_name = "MailboxDO"
+script_name = "mmv2-ingress"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AgentDO"]
+
+[[d1_databases]]
+binding = "CONFIG_DB"
+database_name = "mmv2-config"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations/d1"
+
+[[r2_buckets]]
+binding = "RAW_BUCKET"
+bucket_name = "mmv2-raw"
+
+[[r2_buckets]]
+binding = "QUARANTINE_BUCKET"
+bucket_name = "mmv2-quarantine"
+
+[[send_email]]
+name = "SEND_EMAIL"
+
+[[queues.producers]]
+binding = "SEND_RETRY_QUEUE"
+queue = "mmv2-send-retry"
+
+[[queues.consumers]]
+queue = "mmv2-send-retry"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 8
+dead_letter_queue = "mmv2-send-retry-dlq"

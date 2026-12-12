@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+dist/
+coverage/
+.DS_Store
+lean/.lake/
+*.log
+.env
+.env.*

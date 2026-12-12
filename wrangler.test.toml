@@ -1,0 +1,31 @@
+name = "mmv2-test-worker"
+main = "src/ingress/worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["webcrypto_modern_algorithms", "global_fetch_strictly_public"]
+workers_dev = false
+
+[vars]
+DIRECTORY_URL = "https://directory.layr0.dev"
+TRUSTED_SERVICE_DIDS = ""
+TRUSTED_DELEGATION_ROOTS = ""
+ALLOWED_MAILBOXES = ""
+
+[[durable_objects.bindings]]
+name = "MAILBOX_DO"
+class_name = "MailboxDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MailboxDO"]
+
+[[r2_buckets]]
+binding = "RAW_BUCKET"
+bucket_name = "mmv2-raw-test"
+
+[[r2_buckets]]
+binding = "QUARANTINE_BUCKET"
+bucket_name = "mmv2-quarantine-test"
+
+[[queues.producers]]
+binding = "INGRESS_QUEUE"
+queue = "mmv2-ingress-test"
