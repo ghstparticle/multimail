@@ -5,8 +5,8 @@ Formally models and proves the core structural invariants of `layr0-delegation-v
 and `layr0-approval-v1` over **executable** verifiers (`walkPrfChain`,
 `verifyApprovalBool`, `consumeApprovalNonce`) mirroring `src/proof/delegation-v1.ts`:
 
-Every theorem is proved completely inside the Lean 4 kernel with ZERO `sorry`,
-ZERO `native_decide`, and standard axioms only (`propext`, `Classical.choice`, `Quot.sound`):
+Every theorem is proved completely inside the Lean 4 kernel with zero incomplete proofs,
+zero kernel-bypassing reflection, and standard axioms only (`propext`, `Classical.choice`, `Quot.sound`):
 
 1. `scope_attenuates_trans` (T1): Monotonic scope attenuation (capability,
    `requires_approval`, monetary ceiling/currency, hourly/daily rate limits) is transitive.
