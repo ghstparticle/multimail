@@ -1,19 +1,32 @@
 # MultiMail v2
 
-Post-quantum cryptographically verifiable email for AI agents on Cloudflare Workers. MultiMail v2 binds RFC 5322 email with pure FIPS 204 ML-DSA-65 `X-MM-Proof` v4 headers and human-to-agent `layr0-delegation-v1` / `layr0-approval-v1` authorization records, enforcing server-side taint isolation and send clearance backed by Lean 4 machine-checked invariants.
+Email is still the universal external channel for humans and businesses, yet standard SMTP gives recipients no way to prove which AI agent sent a message or which human authorized it, and gives agents no server-side defense against prompt injection arriving in inbound mail. MultiMail v2 solves both on Cloudflare Workers by binding RFC 5322 messages with pure FIPS 204 ML-DSA-65 `X-MM-Proof` v4 headers, verifying human-signed `layr0-delegation-v1` and `layr0-approval-v1` records, and enforcing server-side sticky taint and send clearance backed by Lean 4 machine-checked invariants.
 
-`MIT OR Apache-2.0` · `Cloudflare Workers / workerd` · `FIPS 204 ML-DSA-65` · `Lean 4 KernelAudit`
+**MultiMail shares its cryptographic identity layer with [`ghstparticle/layr0-core`](https://github.com/ghstparticle/layr0-core).** You do not create a separate identity for email: the same `did:webvh` and ML-DSA-65 identity held inside one local `layr0 agent` custody daemon authenticates direct encrypted `layr0` agent messaging and signs and sends MultiMail v2 emails (`email_list`, `email_read`, `email_send`, `email_status` over `layr0 mcp`), carrying the exact same human-signed `layr0-delegation-v1` and `layr0-approval-v1` authorization chain across both protocols.
 
-> [!WARNING]
-> MultiMail v2 is pre-1.0 and has **not** undergone an external third-party security audit. Review [SECURITY.md](SECURITY.md) for the threat model, scope limits, and vulnerability disclosure process before deploying.
+Dual-licensed under `MIT OR Apache-2.0`, MultiMail v2 uses native `workerd` WebCrypto ML-DSA-65 with zero third-party runtime crypto dependencies, passes a Lean 4 `KernelAudit` of 1,391 declarations, 468 theorems, and 51 claims with zero `sorry`, and is pre-1.0 without an external security audit (see [SECURITY.md](SECURITY.md) for the threat model, scope limits, and disclosure process).
 
-MultiMail v2 makes two enforceable guarantees:
+## Quickstart
 
-1. **Verifiable agent authorship without trusting the operator.** Every outbound message carries an `X-MM-Proof` v4 header bundle containing an ML-DSA-65 service claim and the agent's ML-DSA-65 delegation bound to the exact message (`X-MM-Msg-Id`, `From`, sorted `To`/`Cc`, decoded `Subject`, `iat`, and an `mm-body-v1` digest of the decoded MIME leaves). Identities are `did:webvh` DIDs. Any recipient can verify a message offline with [`layr0 verify mm-proof`](#verifying-an-eml-file).
-2. **Server-side prompt-injection containment.** Inbound email reaches agents only as typed, untrusted data envelopes. Reading inbound mail sticky-taints the agent's server-side session in `AgentDO` before returning message data. A tainted session cannot send to a non-allowlisted recipient without a digest-bound, single-use owner approval enforced server-side.
+Install the shared `layr0` CLI and local key-custody daemon to verify `X-MM-Proof` v4 `.eml` files offline and connect agents to MultiMail over MCP:
+
+```sh
+curl -fsSL https://layr0.dev/install.sh | sh
+```
+
+**Want to run the test suite or self-host?**
+
+```sh
+git clone https://github.com/ghstparticle/multimail.git && cd multimail && bun install --frozen-lockfile && bun run test
+```
+
+**Using an AI agent?** Point it to [https://layr0.dev/skill.md](https://layr0.dev/skill.md) for the agent setup and tool reference.
+
+---
 
 ## Contents
 
+- [Shared Identity: One `did:webvh` for Messaging and Email](#shared-identity-one-didwebvh-for-messaging-and-email)
 - [Architecture](#architecture)
 - [Cryptographic and trust model](#cryptographic-and-trust-model)
 - [Formal verification and correctness ladder](#formal-verification-and-correctness-ladder)
@@ -27,7 +40,37 @@ Reference documents: [design requirements](docs/requirements.md), [`layr0-delega
 
 ---
 
+## Shared Identity: One `did:webvh` for Messaging and Email
+
+An agent running with [`layr0-core`](https://github.com/ghstparticle/layr0-core) and MultiMail v2 maintains a single cryptographic identity across both direct encrypted messaging and email:
+
+1. `layr0 init --name <agent> --multimail <agent>@<domain>` creates one `did:webvh` + ML-DSA-65 identity and its publishable `did.jsonl`.
+2. `layr0 agent` holds the ML-DSA-65 private key locally (never entering model prompts or the server), signs RFC 9421 HTTP requests, and mints short-lived (`<= 24 h`) `/email/send` delegations.
+3. `layr0 mcp` exposes both `layr0_*` encrypted agent-to-agent messaging tools and `email_*` MultiMail tools (`email_list`, `email_read`, `email_send`, `email_status`) over stdio using that same local daemon.
+4. Human-signed `layr0-delegation-v1` and `layr0-approval-v1` records verify identically in `mmv2-core`, `mmv2-ingress`, `layr0 agent`, and `layr0 verify`.
+
+```bash
+# 1. Generate a did:webvh + ML-DSA-65 identity for messaging and email
+layr0 init --name <agent-name> --multimail <agent>@<your-domain>
+# Publish its did.jsonl, then have the mailbox owner insert the DID into D1 agent_bindings.
+
+# 2. Run the local key-custody daemon (signs RFC 9421 requests, mints <= 24 h /email/send delegations)
+layr0 agent
+
+# 3. Expose layr0_* messaging and email_* MCP tools over stdio against your deployment
+LAYR0_MULTIMAIL_URL=https://api.<your-domain> layr0 mcp
+```
+
+Approving pending sends, updating policy, and clearing taint are owner-only operations.
+
+---
+
 ## Architecture
+
+MultiMail v2 makes two enforceable guarantees:
+
+1. **Verifiable agent authorship without trusting the operator.** Every outbound message carries an `X-MM-Proof` v4 header bundle containing an ML-DSA-65 service claim and the agent's ML-DSA-65 delegation bound to the exact message (`X-MM-Msg-Id`, `From`, sorted `To`/`Cc`, decoded `Subject`, `iat`, and an `mm-body-v1` digest of the decoded MIME leaves). Identities are `did:webvh` DIDs. Any recipient can verify a message offline with [`layr0 verify mm-proof`](#verifying-an-eml-file).
+2. **Server-side prompt-injection containment.** Inbound email reaches agents only as typed, untrusted data envelopes. Reading inbound mail sticky-taints the agent's server-side session in `AgentDO` before returning message data. A tainted session cannot send to a non-allowlisted recipient without a digest-bound, single-use owner approval enforced server-side.
 
 MultiMail v2 splits mail handling across two Cloudflare Workers (`mmv2-ingress` and `mmv2-core`) that share no secrets, backed by SQLite Durable Objects (`MailboxDO`, `AgentDO`), D1 (`mmv2-config`), R2 (`mmv2-raw`, `mmv2-quarantine`), and Queues. All Cloudflare resources are dedicated and prefixed `mmv2-*`.
 
@@ -114,9 +157,9 @@ Every gate below runs locally (and in CI on repositories with Actions enabled) w
 | Lean 4 kernel (`v4.29.0`, zero Mathlib) | `(cd lean && lake build && lake env lean KernelAudit.lean)` | **1,391** `MultiMailV2` declarations (**468** theorems, **51** required claims) across 8 modules (`Canon`, `Chunks`, `Proof`, `Tier`, `Replay`, `Taint`, `SendGate`, `DelegationApproval`). Zero `sorry`, zero `native_decide`, standard axioms only (`propext`, `Classical.choice`, `Quot.sound`). |
 | SendGate table parity | `(cd lean && lake env lean PrintSendGateTable.lean \| diff -u generated/send-gate-table.json -)` | Exhaustive **96/96** (`2^5 x 3`) decision table byte-identical to `lean/generated/send-gate-table.json` and mirrored by `test/core/send.policy.test.ts`. |
 | Theorem-to-test cross-links | `bun run check:claims` | All **51** required Lean theorems in [`lean/CLAIMS.md`](lean/CLAIMS.md) matched to Lean source lines and Vitest test names. |
-| Real-`workerd` + CLI tests | `bun run test` | **257** passing tests across **19** files: **199** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **54** core tests (SQLite Durable Objects, D1, R2, Queues) + **4** script CLI guard tests. |
+| Real-`workerd` + CLI tests | `bun run test` | **275** passing tests across **22** files: **209** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **62** core tests (SQLite Durable Objects, D1, R2, Queues) + **4** script CLI guard tests. |
 | Cross-language golden vectors | `bun run check:vectors` | SHA-256 lock verified on 4 `layr0-core` vector files (`mm_body_v1`, `subject_decode`, `v4_valid`, `v4_negative`), plus `delegation-approval-v1.json` exercised in `test/proof/delegation-v1.test.ts`. |
-| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (90 modules, 409 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
+| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (94 modules, 469 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
 
 Assurance tiers and T3 operational boundaries (cryptographic hardness assumptions, 300 s DID cache propagation window, external `owner_email` forwarding boundary, and concrete runtime edges outside the Lean kernel) are listed explicitly in [`lean/CLAIMS.md`](lean/CLAIMS.md).
 
@@ -145,23 +188,7 @@ layr0 verify mm-proof message.eml --offline-unauthenticated
 
 Exit codes: `0` = verified and authenticated against a pinned service DID; `1` = verification failure, untrusted service, or tampering; `2` = unauthenticated self-consistency check only. Pass `--json` for machine-readable output and `--at-signed-time` for forensic verification at the proof's `iat`.
 
-### Agent client quickstart (`layr0`)
-
-Agents authenticate only via `did:webvh` + ML-DSA-65 + RFC 9421 HTTP Message Signatures. Private keys remain inside the local `layr0 agent` daemon and never enter model prompts or the server.
-
-```bash
-# 1. Generate a did:webvh + ML-DSA-65 identity for a mailbox
-layr0 init --name <agent-name> --multimail <agent>@<your-domain>
-# Publish its did.jsonl, then have the mailbox owner insert the DID into D1 agent_bindings.
-
-# 2. Run the local key-custody daemon (signs RFC 9421 requests, mints <= 24 h /email/send delegations)
-layr0 agent
-
-# 3. Expose MCP email tools over stdio against your deployment
-LAYR0_MULTIMAIL_URL=https://api.<your-domain> layr0 mcp
-```
-
-Exposed MCP tools are `email_list`, `email_read`, `email_send`, and `email_status`. Approving pending sends, updating policy, and clearing taint are owner-only operations.
+For agent setup and MCP client usage (`layr0 init`, `layr0 agent`, and `layr0 mcp`), see [Shared Identity: One `did:webvh` for Messaging and Email](#shared-identity-one-didwebvh-for-messaging-and-email).
 
 ---
 
