@@ -34,6 +34,16 @@ zero kernel-bypassing reflection, and standard axioms only (`propext`, `Classica
 10. `approval_expired_delegation_rejected` (T1): Over executable `verifyApprovalBool`,
     any delegation whose window is inactive at `now ± skew` is unconditionally rejected
     even when the approval's own window is active.
+11. `four_mldsa65_signatures_exceed_cf_header_budget` (T1): Any custom header set whose
+    separately base64url-encoded bundles carry at least four 3,309-byte ML-DSA-65 signatures
+    measures more than Cloudflare's 16,384 B budget (`4 * ceil(3309 * 4 / 3) = 17,648`).
+12. `preflight_failure_preserves_nonce_and_tokens` (T1): In the executable owner-approved
+    send admission model, a failed deterministic pre-send check (header budget, transport)
+    leaves the used-nonce set, rate tokens, and send count unchanged.
+13. `preflight_failure_retry_delivers` (T1): After a failed pre-send check, retrying the
+    same fresh approval nonce with a passing check and an available token delivers.
+14. `owner_approved_send_at_most_once` (T1): Once an approval nonce has delivered, no later
+    admission with that nonce ever delivers again or changes the send count.
 -/
 
 namespace MultiMailV2
@@ -906,5 +916,141 @@ theorem approval_expired_delegation_rejected
     rcases verify_approval_bool_elim hRes with ⟨_, _, _, _, hActive, _, _, _, _, _, _, _, _, _, _⟩
     rw [hInactive] at hActive
     cases hActive
+
+-- ---------------------------------------------------------------------------
+-- Part 5: Pre-send Header Budget & No-Burn Admission Ordering
+-- ---------------------------------------------------------------------------
+
+/-- FIPS 204 ML-DSA-65 signature size in bytes (`MLDSA65_SIG_BYTES`). -/
+def mlDsa65SigBytes : Nat := 3309
+
+/-- Cloudflare Email Service total custom header budget (`CF_MAX_TOTAL_CUSTOM_HEADERS_BYTES`). -/
+def cfMaxCustomHeaderBytes : Nat := 16384
+
+/-- Unpadded base64url length of `n` raw bytes: `ceil(4n / 3)`. -/
+def b64urlLen (n : Nat) : Nat := (4 * n + 2) / 3
+
+/--
+Lower bound on the Cloudflare-measured size of a custom header set: every bundle
+(`X-MM-Proof`, `X-MM-Delegation`, `X-MM-Approval`) is base64url-encoded on its own and
+split into header values, and header names, manifests, `": "` and CRLF add `overhead ≥ 0`.
+-/
+def headerBytesLowerBound (bundles : List Nat) (overhead : Nat) : Nat :=
+  overhead + (bundles.map b64urlLen).sum
+
+private theorem b64url_len_subadditive (a b : Nat) :
+    b64urlLen (a + b) ≤ b64urlLen a + b64urlLen b := by
+  unfold b64urlLen
+  omega
+
+private theorem b64url_len_sum_le (bundles : List Nat) :
+    b64urlLen bundles.sum ≤ (bundles.map b64urlLen).sum := by
+  induction bundles with
+  | nil => simp [b64urlLen]
+  | cons x xs ih =>
+    simp only [List.sum_cons, List.map_cons]
+    have hSub := b64url_len_subadditive x xs.sum
+    omega
+
+/--
+Theorem 11 (`four_mldsa65_signatures_exceed_cf_header_budget`, T1):
+If the raw bundles together hold at least four ML-DSA-65 signatures, the header set is
+over budget no matter how the bundles are split or how small the remaining fields are.
+-/
+theorem four_mldsa65_signatures_exceed_cf_header_budget
+    (bundles : List Nat) (overhead : Nat)
+    (hSigs : 4 * mlDsa65SigBytes ≤ bundles.sum) :
+    cfMaxCustomHeaderBytes < headerBytesLowerBound bundles overhead := by
+  have hSum := b64url_len_sum_le bundles
+  unfold mlDsa65SigBytes at hSigs
+  have hB64 : 17648 ≤ b64urlLen bundles.sum := by
+    unfold b64urlLen
+    omega
+  unfold headerBytesLowerBound cfMaxCustomHeaderBytes
+  omega
+
+/-- Abstract state touched by an owner-approved `POST /v2/mailboxes/:addr/messages`. -/
+structure SendAdmissionState where
+  usedNonces : List NonceV1
+  tokens     : Nat
+  sends      : Nat
+
+/-- Response class of one owner-approved send admission. -/
+inductive SendAdmissionOutcome where
+  /-- `422 HEADER_BUDGET_EXCEEDED` or `503 TRANSPORT_UNAVAILABLE`. -/
+  | preflightRejected
+  /-- `429 RATE_LIMIT_EXCEEDED`. -/
+  | rateLimited
+  /-- `409 APPROVAL_NONCE_REPLAYED` (the reserved token is spent). -/
+  | nonceReplayed
+  /-- `202 accepted`. -/
+  | delivered
+  deriving DecidableEq
+
+/--
+Executable model of the admission order in `handleSendMessage`: deterministic pre-send
+checks first, then the AgentDO rate token, then the single-use owner nonce, then send.
+-/
+def admitOwnerApprovedSend (preflightOk : Bool) (nonce : NonceV1) (s : SendAdmissionState) :
+    SendAdmissionOutcome × SendAdmissionState :=
+  match preflightOk with
+  | false => (.preflightRejected, s)
+  | true =>
+    if s.tokens = 0 then
+      (.rateLimited, s)
+    else if s.usedNonces.contains nonce then
+      (.nonceReplayed, { s with tokens := s.tokens - 1 })
+    else
+      (.delivered,
+        { usedNonces := nonce :: s.usedNonces, tokens := s.tokens - 1, sends := s.sends + 1 })
+
+/--
+Theorem 12 (`preflight_failure_preserves_nonce_and_tokens`, T1):
+A failed pre-send check returns `preflightRejected` and leaves the state untouched.
+-/
+theorem preflight_failure_preserves_nonce_and_tokens
+    (nonce : NonceV1) (s : SendAdmissionState) :
+    admitOwnerApprovedSend false nonce s = (.preflightRejected, s) := rfl
+
+/--
+Theorem 13 (`preflight_failure_retry_delivers`, T1):
+After a failed pre-send check, the same fresh approval nonce still delivers on retry.
+-/
+theorem preflight_failure_retry_delivers
+    (nonce : NonceV1) (s : SendAdmissionState)
+    (hTokens : 0 < s.tokens) (hFresh : nonce ∉ s.usedNonces) :
+    (admitOwnerApprovedSend true nonce (admitOwnerApprovedSend false nonce s).2).1 =
+      .delivered := by
+  have hNe : s.tokens ≠ 0 := Nat.pos_iff_ne_zero.mp hTokens
+  simp [admitOwnerApprovedSend, hNe, hFresh]
+
+/--
+Theorem 14 (`owner_approved_send_at_most_once`, T1):
+Once a nonce has delivered, every later admission with that nonce (whatever the pre-send
+check result) neither delivers nor changes the send count.
+-/
+theorem owner_approved_send_at_most_once
+    (p p' : Bool) (nonce : NonceV1) (s s' : SendAdmissionState)
+    (hDelivered : admitOwnerApprovedSend p nonce s = (.delivered, s')) :
+    (admitOwnerApprovedSend p' nonce s').1 ≠ .delivered ∧
+    (admitOwnerApprovedSend p' nonce s').2.sends = s'.sends := by
+  have hUsed : nonce ∈ s'.usedNonces := by
+    cases p with
+    | false => simp [admitOwnerApprovedSend] at hDelivered
+    | true =>
+      unfold admitOwnerApprovedSend at hDelivered
+      by_cases hT : s.tokens = 0
+      · simp [hT] at hDelivered
+      · by_cases hC : nonce ∈ s.usedNonces
+        · simp [hT, hC] at hDelivered
+        · simp [hT, hC] at hDelivered
+          subst hDelivered
+          simp
+  cases p' with
+  | false => simp [admitOwnerApprovedSend]
+  | true =>
+    by_cases hT' : s'.tokens = 0
+    · simp [admitOwnerApprovedSend, hT']
+    · simp [admitOwnerApprovedSend, hT', hUsed]
 
 end MultiMailV2

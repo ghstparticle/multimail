@@ -7,6 +7,7 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { CoreEnv } from "../../src/core/env.ts";
 import type { SignedMessage } from "../../src/core/signer.ts";
 import { createCoreHandler } from "../../src/core/worker.ts";
 import { getApprovalById } from "../../src/policy/approval.ts";
@@ -1092,6 +1093,120 @@ describe("PR3b Send Pipeline, Approvals & Prompt-Injection Defense (workerd)", (
     );
     expect(confirmAfterReject.status).toBe(409);
     expect(recipientTransport.sent).toHaveLength(0);
+  });
+
+  it("confirm pre-send transport check: 503 TRANSPORT_UNAVAILABLE on /confirm leaves the approval pending and unconsumed; confirming again once transport is available sends exactly once", async () => {
+    const seed = makeSeedHex(0x47);
+    const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seed.bytes);
+    const agent = await buildWebvhIdentity("directory.layr0.dev:agents:nate-confirm-503");
+
+    await seedSendConfig(env.CONFIG_DB, {
+      mailbox,
+      ownerDid,
+      ownerEmail,
+      agentDid: agent.did,
+      allowlist: [],
+      nowUnixSecs: baseTime,
+    });
+
+    const msgId = "01JFMV2C503000000000000001";
+    const reader = new InMemoryMailboxReader();
+    reader.seed(makeSampleEnvelope(mailbox, msgId, "External", "Untrusted"));
+
+    const recipientTransport = new SpyOutboundTransport();
+    const systemTransport = new SpyOutboundTransport();
+    const resolver = makeInMemoryResolver(
+      new Map([
+        [service.did, service.didJsonl],
+        [agent.did, agent.didJsonl],
+      ]),
+    );
+    const baseOverrides = {
+      didResolver: resolver,
+      mailboxReader: reader,
+      systemMailTransport: systemTransport,
+      serviceDid: service.did,
+      v2MailDomain: "agents.multimail.dev",
+      systemMailFrom: "system@agents.multimail.dev",
+      serviceSeedSecret: seed.hex,
+      approvalHmacSecret: TEST_HMAC_SECRET,
+      nowUnixSecs: () => baseTime,
+    };
+    const app = createCoreHandler({ ...baseOverrides, outboundTransport: recipientTransport });
+    // No outbound override and no SEND_EMAIL binding -> deps.outboundTransport === undefined.
+    const appNoTransport = createCoreHandler(baseOverrides);
+    const envNoTransport: CoreEnv = { ...env, SEND_EMAIL: undefined };
+
+    const sessionId = "01JFMV2SESSC50300000000001";
+    const readReq = await signHttpRequestMlDsa65({
+      method: "GET",
+      url: `https://api.agents.multimail.dev/v2/mailboxes/${mailbox}/messages/${msgId}`,
+      keyPair: agent.mldsaKeyPair,
+      created: baseTime,
+      expires: baseTime + 120,
+      nonce: "nonce_c503_read_01",
+      sessionId,
+      agentDidHeader: agent.did,
+    });
+    expect((await app.fetch(readReq.request, env)).status).toBe(200);
+
+    const sendReq = await signHttpRequestMlDsa65({
+      method: "POST",
+      url: `https://api.agents.multimail.dev/v2/mailboxes/${mailbox}/messages`,
+      body: utf8Encode(
+        JSON.stringify({
+          to: ["partner@external.example"],
+          subject: "Confirm after outage",
+          text: "Held for owner approval",
+          delegation: await issueTestDelegationB64({
+            agentDid: agent.did,
+            serviceDid: service.did,
+            mailbox,
+            keyPair: agent.mldsaKeyPair,
+            now: baseTime,
+          }),
+        }),
+      ),
+      keyPair: agent.mldsaKeyPair,
+      created: baseTime,
+      expires: baseTime + 120,
+      nonce: "nonce_c503_send_01",
+      sessionId,
+      agentDidHeader: agent.did,
+    });
+    const sendResp = await app.fetch(sendReq.request, env);
+    expect(sendResp.status).toBe(202);
+    const approvalId = String((await parseJsonObject(sendResp))["approval_id"]);
+    const linkUrl = extractApprovalLinkUrl(systemTransport.sent[0]?.text ?? "");
+    const previewJson = await parseJsonObject(
+      await app.fetch(new Request(linkUrl, { method: "GET", headers: { accept: "application/json" } }), env),
+    );
+    const confirmToken = String(previewJson["confirm_token"]);
+    const confirmReq = () =>
+      new Request(`https://api.agents.multimail.dev/v2/approvals/${approvalId}/confirm`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: confirmToken }),
+      });
+
+    const outage = await appNoTransport.fetch(confirmReq(), envNoTransport);
+    expect(outage.status).toBe(503);
+    expect((await parseJsonObject(outage))["error"]).toBe("TRANSPORT_UNAVAILABLE");
+    const parsedId = parseUlid(approvalId);
+    expect(parsedId.ok).toBe(true);
+    if (!parsedId.ok) return;
+    const afterOutage = await getApprovalById(env.CONFIG_DB, parsedId.value);
+    expect(afterOutage.ok && afterOutage.value?.consumedAt === null).toBe(true);
+    expect(recipientTransport.sent).toHaveLength(0);
+
+    const recovered = await app.fetch(confirmReq(), env);
+    expect(recovered.status).toBe(202);
+    expect((await parseJsonObject(recovered))["status"]).toBe("accepted");
+    expect(recipientTransport.sent).toHaveLength(1);
+
+    const doubleClick = await app.fetch(confirmReq(), env);
+    expect(doubleClick.status).toBe(409);
+    expect(recipientTransport.sent).toHaveLength(1);
   });
 
   it("P2-5, P2-6, P2-7, P2-8, P2-11: blocks agent-readable owner_email (500), attachments (400), non-allowlisted headers (400), CR/LF/NUL & RFC2047 subjects (400), and deactivated DID on /confirm (403)", async () => {

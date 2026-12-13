@@ -163,7 +163,7 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     await applyD1Migrations(env.CONFIG_DB, [...env.TEST_MIGRATIONS]);
   });
 
-  it("auto-drops pk=1 -> pk=0 when allowlisted In-Reply-To + References push total over 16,384 B and verifies cleanly; forced overflow at pk=0 returns 500 fail-closed with 0 sends", async () => {
+  it("auto-drops pk=1 -> pk=0 when allowlisted In-Reply-To + References push total over 16,384 B and verifies cleanly; forced overflow at pk=0 returns 422 before any send or rate-token spend", async () => {
     const seedBytes = new Uint8Array(32).fill(0x51);
     const seedHex = hexEncodeLower(seedBytes);
     const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seedBytes);
@@ -262,7 +262,8 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     expect(verified.ok).toBe(true);
 
     // 2. Forced overflow even at pk=0: valid delegation with ~5.5 KiB meta + allowlisted threading headers
-    //    pushes even pk=0 over 16,384 B -> MUST fail closed with HTTP 500 and ZERO transport calls!
+    //    pushes even pk=0 over 16,384 B -> the pre-send preflight rejects it with HTTP 422
+    //    (deterministic caller error) before the AgentDO rate token, with ZERO transport calls!
     const largeMetaDlgB64 = await makeDelegation(
       agent.did,
       service.did,
@@ -281,7 +282,7 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
         JSON.stringify({
           to: [ownerEmail],
           subject: "Budget overflow",
-          text: "Must fail closed 500",
+          text: "Must fail closed 422",
           in_reply_to: inReplyToVal,
           references: [refsVal],
           delegation: largeMetaDlgB64,
@@ -294,7 +295,7 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
       agentDidHeader: agent.did,
     });
     const respOverflow = await app.fetch(reqOverflow.request, env);
-    expect(respOverflow.status).toBe(500);
+    expect(respOverflow.status).toBe(422);
     expect((await parseJsonObject(respOverflow))["error"]).toBe("HEADER_BUDGET_EXCEEDED");
     expect(capture.sent).toHaveLength(1);
   });

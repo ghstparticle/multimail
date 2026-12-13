@@ -6,9 +6,10 @@
  * Security & wire-budget invariants:
  * - Zero double-base64url bloat: encodes each record as compact deterministic CBOR
  *   `[unsignedJcsText: tstr, sigRawBytes: bstr(3309), kidBytes?: bstr(34)]`, saving
- *   ~1,530 B per ML-DSA-65 signature so a 1-hop `owner_delegation` (~5.1 KiB) fits
- *   cleanly alongside `X-MM-Proof` v4 (`pk=0`, ~9.9 KiB) inside Cloudflare's hard
- *   16,384 B custom header cap (~15.1 KiB total).
+ *   ~1,530 B per ML-DSA-65 signature so a 1-hop `owner_delegation` (~5.2 KB) fits
+ *   alongside `X-MM-Proof` v4 (`pk=0`, ~10.4 KB) inside Cloudflare's hard 16,384 B
+ *   custom header cap (~15.7 KB total). A fourth signature (attached `X-MM-Approval`
+ *   or a 2-hop chain) can never fit: 4 x 4,412 base64url chars = 17,648 B.
  * - Strict RFC 5322 §2.1.1 unfolded line length cap: chunk value width is capped at
  *   950 chars so every emitted physical line `Name: Value` is strictly `<= 980` chars
  *   (`<= 998` octets without folding).

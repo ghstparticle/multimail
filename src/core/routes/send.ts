@@ -115,7 +115,12 @@ import {
   type ClearedSend,
   type PreparedMessageContent,
 } from "../pipeline.ts";
-import { signServiceClaim, verifySignerConfigured } from "../signer.ts";
+import {
+  preflightAgentSendHeaders,
+  signServiceClaim,
+  verifySignerConfigured,
+  type HeaderPreflightError,
+} from "../signer.ts";
 import { sendApprovalRequestEmail } from "../system-mail.ts";
 import { jsonResponse } from "./read.ts";
 
@@ -1067,36 +1072,30 @@ async function verifyOwnerDelegationForMailbox(
   return ok({ verifiedChain, matchedScope });
 }
 
+function transportUnavailableResponse(): Response {
+  return jsonResponse(
+    { error: "TRANSPORT_UNAVAILABLE", message: "outbound transport not configured" },
+    503,
+  );
+}
+
+function headerPreflightErrorResponse(e: HeaderPreflightError): Response {
+  if (e.httpStatus === 503) {
+    return jsonResponse({ error: "SIGNER_UNAVAILABLE", message: "service signer unavailable" }, 503);
+  }
+  return jsonResponse({ error: e.code, message: e.message }, e.httpStatus);
+}
+
 async function signAndDeliver(
   clearedOrApproved: ClearedSend | ApprovedSend,
-  transport: OutboundTransport | undefined,
+  // Callers check transport availability in their pre-send gate, before any irreversible step.
+  transport: OutboundTransport,
   deps: CoreRuntimeDeps,
   nowUnixSecs: number,
   extraBodyFields?: Readonly<Record<string, unknown>>,
 ): Promise<{ readonly response: Response; readonly providerMessageId?: string | undefined }> {
   const agentDid = clearedOrApproved.kind === "agent" ? clearedOrApproved.agentDid : deps.serviceDid;
   const msg = clearedOrApproved.message;
-
-  if (transport === undefined) {
-    try {
-      await deps.agentDo.recordSubmitted(
-        agentDid,
-        msg.preparedDigest,
-        msg.from,
-        msg.mmMsgId,
-        "failed",
-        nowUnixSecs,
-      );
-    } catch {
-      // Best-effort cleanup of reserved state.
-    }
-    return {
-      response: jsonResponse(
-        { error: "TRANSPORT_UNAVAILABLE", message: "outbound transport not configured" },
-        503,
-      ),
-    };
-  }
 
   const signedRes = await signServiceClaim(clearedOrApproved, {
     serviceDid: deps.serviceDid,
@@ -1427,7 +1426,7 @@ export async function handleSendMessage(
           reason: encodedDlgRes.error.code,
           message: encodedDlgRes.error.message,
         },
-        500,
+        422,
       );
     }
 
@@ -1468,7 +1467,7 @@ export async function handleSendMessage(
               reason: encodedAppRes.error.code,
               message: encodedAppRes.error.message,
             },
-            500,
+            422,
           );
         }
         ownerProofHeaders.push(...encodedAppRes.value.headers);
@@ -1495,6 +1494,31 @@ export async function handleSendMessage(
         leafDigest: verifiedOwnerChain.leafDigest,
       },
     });
+  }
+
+  // Deterministic pre-send gate, run BEFORE any irreversible step (AgentDO rate token,
+  // owner approval nonce). Failures here are retryable with the SAME unburned approval:
+  // - no outbound transport -> 503 TRANSPORT_UNAVAILABLE (no outcome of this request can deliver);
+  // - exact Cloudflare custom header set (X-MM-Msg-Id + extra + X-MM-Delegation* +
+  //   X-MM-Approval* + X-MM-Proof*) over 16,384 B -> 422 HEADER_BUDGET_EXCEEDED.
+  // The preflight measures exactly what `signServiceClaim` will emit, including headers a
+  // pending approval will later carry through `/confirm`.
+  if (deps.outboundTransport === undefined) {
+    return transportUnavailableResponse();
+  }
+  const preflightRes = await preflightAgentSendHeaders(
+    {
+      agentDid: authenticated.auth.agentDid,
+      message: prepared.message,
+      delegationCose: prepared.delegationCose,
+      delegationExp: prepared.delegation.payload.exp,
+      agentPkRaw: prepared.delegation.verifiedMlDsa65Pk,
+      ownerProofHeaders: prepared.ownerProofHeaders,
+    },
+    { serviceDid: deps.serviceDid, seedSecret: deps.serviceSeedSecret },
+  );
+  if (!preflightRes.ok) {
+    return headerPreflightErrorResponse(preflightRes.error);
   }
 
   // Atomic AgentDO call (P1-2):
@@ -1732,8 +1756,9 @@ export async function handleSendMessage(
     );
     if (previewTokenRes.ok && mailboxPolicy.ownerEmail !== null) {
       const sysFromParsed = parseMailboxAddr(deps.systemMailFrom);
+      // `deps.outboundTransport` is defined here (pre-send gate above), so a fallback always exists.
       const sysTransport = deps.systemMailTransport ?? deps.outboundTransport;
-      if (sysFromParsed.ok && sysTransport !== undefined) {
+      if (sysFromParsed.ok) {
         const baseUrl = deps.approvalBaseUrl.replace(/\/+$/, "");
         const approvalLinkUrl = `${baseUrl}/v2/approvals/${approvalRec.id}?token=${encodeURIComponent(previewTokenRes.value.token)}`;
         const notifyRes = await sendApprovalRequestEmail({
@@ -2264,7 +2289,7 @@ export async function handleConfirmApproval(
           reason: encodedDlgRes.error.code,
           message: encodedDlgRes.error.message,
         },
-        500,
+        422,
       );
     }
     pendingForApprove = attachOwnerProofToPending(pendingForApprove, {
@@ -2276,6 +2301,23 @@ export async function handleConfirmApproval(
         leafDigest: ownerReverifyRes.value.verifiedChain.leafDigest,
       },
     });
+  }
+
+  // Deterministic pre-send gate BEFORE the single-use approval is consumed, so a missing
+  // transport or an oversized header set never burns the owner's confirmation. A missing
+  // transport leaves the approval pending and the reservation intact for a later retry.
+  if (deps.outboundTransport === undefined) {
+    return transportUnavailableResponse();
+  }
+  const confirmPreflightRes = await preflightAgentSendHeaders(pendingForApprove, {
+    serviceDid: deps.serviceDid,
+    seedSecret: deps.serviceSeedSecret,
+  });
+  if (!confirmPreflightRes.ok) {
+    if (confirmPreflightRes.error.httpStatus !== 503) {
+      await releaseIdempotencyOnPreConsumeFailure(pendingForApprove.message.mmMsgId);
+    }
+    return headerPreflightErrorResponse(confirmPreflightRes.error);
   }
 
   // Single-statement atomic D1 consume (prevents double-click double-send).

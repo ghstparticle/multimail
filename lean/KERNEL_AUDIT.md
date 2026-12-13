@@ -34,5 +34,5 @@ lake env lean KernelAudit.lean
 
 ```text
 Build completed successfully (11 jobs).
-KERNEL AUDIT PASSED: 1391 MultiMailV2 declarations (468 theorems, 51 required claims) verified with standard axioms only (propext, Classical.choice, Quot.sound).
+KERNEL AUDIT PASSED: 1453 MultiMailV2 declarations (487 theorems, 55 required claims) verified with standard axioms only (propext, Classical.choice, Quot.sound).
 ```

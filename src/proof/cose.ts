@@ -32,7 +32,7 @@ import {
   kidMatchesMlDsa65PublicKey,
   validateKidBytes,
 } from "./kid.ts";
-import { signMlDsa65, verifyMlDsa65Raw } from "./mldsa.ts";
+import { MLDSA65_SIG_BYTES, signMlDsa65, verifyMlDsa65Raw } from "./mldsa.ts";
 
 export const COSE_TAG_SIGN1 = 18;
 export const COSE_TAG_SIGN = 98;
@@ -442,6 +442,34 @@ export async function verifyCoseSign1MlDsa65(
   });
 }
 
+function encodeProtectedHeaderMlDsa65(kidBytes: Uint8Array, typ: string): Uint8Array {
+  return encodeCbor(
+    cborMap([
+      [cborInt(COSE_HDR_ALG), cborInt(COSE_ALG_ML_DSA_65)],
+      [cborInt(COSE_HDR_KID), cborBytes(kidBytes)],
+      [cborInt(COSE_HDR_TYP), cborText(typ)],
+    ]),
+  );
+}
+
+function encodeTaggedCoseSign1(
+  protectedRaw: Uint8Array,
+  payload: Uint8Array,
+  signature: Uint8Array,
+): Uint8Array {
+  return encodeCbor(
+    cborTag(
+      COSE_TAG_SIGN1,
+      cborArray([
+        cborBytes(protectedRaw),
+        cborMap([]),
+        cborBytes(payload),
+        cborBytes(signature),
+      ]),
+    ),
+  );
+}
+
 /**
  * Sign a payload as a tagged `COSE_Sign1` (tag 18) with ML-DSA-65 (`alg = -49`),
  * protected `kid` (header 4), and `typ` (header 16).
@@ -462,30 +490,35 @@ export async function signCoseSign1MlDsa65(
     return err({ code: "KID_MISMATCH", message: kidCheck.error.message });
   }
 
-  const protectedRaw = encodeCbor(
-    cborMap([
-      [cborInt(COSE_HDR_ALG), cborInt(COSE_ALG_ML_DSA_65)],
-      [cborInt(COSE_HDR_KID), cborBytes(kidBytesRes.value)],
-      [cborInt(COSE_HDR_TYP), cborText(typ)],
-    ]),
-  );
-
+  const protectedRaw = encodeProtectedHeaderMlDsa65(kidBytesRes.value, typ);
   const sigStructure = buildSig1Structure(protectedRaw, externalAad, payload);
   const sigRes = await signMlDsa65(privateKey, sigStructure);
   if (!sigRes.ok) {
     return err({ code: "CRYPTO_ERROR", message: sigRes.error.message });
   }
+  return ok(encodeTaggedCoseSign1(protectedRaw, payload, sigRes.value));
+}
 
-  const coseBytes = encodeCbor(
-    cborTag(
-      COSE_TAG_SIGN1,
-      cborArray([
-        cborBytes(protectedRaw),
-        cborMap([]),
-        cborBytes(payload),
-        cborBytes(sigRes.value),
-      ]),
-    ),
+/**
+ * Exact encoded byte length of the tagged `COSE_Sign1` that `signCoseSign1MlDsa65`
+ * would produce for `(publicKeyRaw, typ, payload)`, computed WITHOUT signing.
+ *
+ * ML-DSA-65 signatures are always exactly `MLDSA65_SIG_BYTES` (3,309 B, FIPS 204;
+ * `signMlDsa65` rejects any other length) and CBOR `bstr` framing depends only on
+ * length, so encoding the same structure around a zero-filled 3,309 B placeholder
+ * yields the byte-identical length. The placeholder never leaves this function.
+ */
+export async function measureCoseSign1MlDsa65Bytes(
+  publicKeyRaw: Uint8Array,
+  typ: string,
+  payload: Uint8Array,
+): Promise<Result<number, CoseError>> {
+  const kidBytesRes = await computeMlDsa65KidBytes(publicKeyRaw);
+  if (!kidBytesRes.ok) {
+    return err({ code: "KID_MISMATCH", message: kidBytesRes.error.message });
+  }
+  const protectedRaw = encodeProtectedHeaderMlDsa65(kidBytesRes.value, typ);
+  return ok(
+    encodeTaggedCoseSign1(protectedRaw, payload, new Uint8Array(MLDSA65_SIG_BYTES)).byteLength,
   );
-  return ok(coseBytes);
 }

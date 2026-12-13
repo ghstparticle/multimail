@@ -69,6 +69,10 @@ private def requiredTheorems : List Name :=
   , `MultiMailV2.approval_root_owner_and_no_escalation
   , `MultiMailV2.approval_nonce_replay_rejected
   , `MultiMailV2.approval_expired_delegation_rejected
+  , `MultiMailV2.four_mldsa65_signatures_exceed_cf_header_budget
+  , `MultiMailV2.preflight_failure_preserves_nonce_and_tokens
+  , `MultiMailV2.preflight_failure_retry_delivers
+  , `MultiMailV2.owner_approved_send_at_most_once
   ]
 
 #eval show MetaM Unit from do

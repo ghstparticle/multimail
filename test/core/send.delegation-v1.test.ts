@@ -9,8 +9,10 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { CoreEnv } from "../../src/core/env.ts";
 import {
   approveWithOwnerApproval,
+  attachOwnerProofToPrepared,
   clearPolicyEvaluated,
   evaluateSendPolicy,
   markAuthenticated,
@@ -18,7 +20,11 @@ import {
   prepareSendMessage,
   receiveSendRequest,
 } from "../../src/core/pipeline.ts";
-import type { SignedMessage } from "../../src/core/signer.ts";
+import {
+  preflightAgentSendHeaders,
+  signServiceClaim,
+  type SignedMessage,
+} from "../../src/core/signer.ts";
 import { createCoreHandler } from "../../src/core/worker.ts";
 import { consumeOwnerApprovalNonceAtomic } from "../../src/policy/approval.ts";
 import {
@@ -36,6 +42,8 @@ import {
   computeEmailSendActionDigestV1,
   decodeOwnerDelegationHeadersV1,
   EMAIL_SEND_ACTION_KIND_V1,
+  encodeOwnerApprovalHeadersV1,
+  encodeOwnerDelegationHeadersV1,
   hasAnyOwnerApprovalHeader,
   hasAnyOwnerDelegationHeader,
   MAX_OWNER_HEADER_LINE_CHARS,
@@ -57,6 +65,7 @@ import {
   measureCustomHeadersBytes,
   verifyMmProof,
 } from "../../src/proof/mm-proof.ts";
+import { MLDSA65_SIG_BYTES } from "../../src/proof/mldsa.ts";
 import { parseAddrSpec, parseMailboxAddr } from "../../src/shared/brand.ts";
 import { ok } from "../../src/shared/result.ts";
 import { CloudflareEmailTransport } from "../../src/transport/cf-email.ts";
@@ -710,7 +719,7 @@ describe("mmv2-core Live layr0-delegation-v1 & layr0-approval-v1 Integration (wo
     expect(transport.sent).toHaveLength(2);
   });
 
-  it("rejects mismatched agent DID, untrusted root, cross-mailbox owner, expired delegation, requires_approval without approval, tampered recipient digest, >16 parents, spoofed extra_headers, and header budget overflow (fail-closed)", async () => {
+  it("rejects mismatched agent DID, untrusted root, cross-mailbox owner, expired delegation, requires_approval without approval, tampered recipient digest, >16 parents, spoofed extra_headers, and header budget overflow (fail-closed 422)", async () => {
     const seed = makeSeedHex(0x64);
     const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seed.bytes);
     const owner = await buildWebvhIdentity("owner.example.com:neg");
@@ -926,8 +935,9 @@ describe("mmv2-core Live layr0-delegation-v1 & layr0-approval-v1 Integration (wo
     expect(rSpoofHdr.status).toBe(400);
     expect((await parseJsonObject(rSpoofHdr))["error"]).toBe("INVALID_HEADER");
 
-    // 9. Header budget overflow fails closed (`500 HEADER_BUDGET_EXCEEDED`, zero truncation):
-    // 2-hop delegation chain + X-MM-Proof (4 ML-DSA-65 sigs total > 16,384 B).
+    // 9. Header budget overflow fails closed before any irreversible step
+    // (`422 HEADER_BUDGET_EXCEEDED`, zero truncation): 2-hop delegation chain + X-MM-Proof
+    // carries 4 ML-DSA-65 signatures = 4 x 4,412 base64url chars = 17,648 B > 16,384 B.
     const root2Hop = await signDelegationV1(
       {
         version: DELEGATION_V1_VERSION,
@@ -961,10 +971,11 @@ describe("mmv2-core Live layr0-delegation-v1 & layr0-approval-v1 Integration (wo
     const rOverflow2Hop = await sendWithPayload({
       owner_delegation: { leaf: leaf2Hop.value, parents: [root2Hop.value] },
     });
-    expect(rOverflow2Hop.status).toBe(500);
+    expect(rOverflow2Hop.status).toBe(422);
     expect((await parseJsonObject(rOverflow2Hop))["error"]).toBe("HEADER_BUDGET_EXCEEDED");
 
-    // 10. `attach_owner_approval: true` alongside 1-hop delegation (> 16,384 B) also fails closed!
+    // 10. `attach_owner_approval: true` alongside 1-hop delegation is also 4 signatures
+    // (> 16,384 B) and fails closed with 422 before the owner nonce is touched.
     const exactActionDigest = await computeEmailActionDigestFromPlainText({
       from: mailbox,
       to: ["peer@partner.example"],
@@ -993,8 +1004,14 @@ describe("mmv2-core Live layr0-delegation-v1 & layr0-approval-v1 Integration (wo
       owner_approval: attachApp.value,
       attach_owner_approval: true,
     });
-    expect(rAttachOverflow.status).toBe(500);
+    expect(rAttachOverflow.status).toBe(422);
     expect((await parseJsonObject(rAttachOverflow))["error"]).toBe("HEADER_BUDGET_EXCEEDED");
+
+    const attachNonceRow = await env.CONFIG_DB
+      .prepare("SELECT nonce FROM owner_approval_nonces WHERE owner_did = ?1 AND nonce = ?2")
+      .bind(owner.did, "attach_overflow_nonce_123456789")
+      .first();
+    expect(attachNonceRow).toBeNull();
 
     // Zero messages crossed transport across all 10 negative cases!
     expect(transport.sent).toHaveLength(0);
@@ -1509,6 +1526,508 @@ describe("mmv2-core Live layr0-delegation-v1 & layr0-approval-v1 Integration (wo
     });
     const resp2 = await handler.fetch(req2.request, env);
     expect(resp2.status).toBe(202);
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it("pre-send header budget: preflightAgentSendHeaders matches signServiceClaim byte-for-byte and rejects every 4-signature header set with 422", async () => {
+    const seed = makeSeedHex(0x69);
+    const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seed.bytes);
+    const owner = await buildWebvhIdentity("owner.example.com:budget");
+    const mid = await buildWebvhIdentity("mid.example.com:budget");
+    const agent = await buildWebvhIdentity("directory.layr0.dev:agents:budget-1");
+    const resolver = makeResolverFromIdentities([service, owner, mid, agent]);
+    const signerConfig = { serviceDid: service.did, seedSecret: seed.hex };
+
+    // Irreducible arithmetic: each ML-DSA-65 signature is 3,309 raw bytes (FIPS 204), i.e.
+    // ceil(3309 * 4 / 3) = 4,412 base64url chars in a header. X-MM-Proof always carries two
+    // (service claim + agent delegation); four signatures exceed the budget on their own.
+    const sigB64Chars = Math.ceil((MLDSA65_SIG_BYTES * 4) / 3);
+    expect(sigB64Chars).toBe(4412);
+    expect(4 * sigB64Chars).toBe(17_648);
+    expect(4 * sigB64Chars).toBeGreaterThan(CF_MAX_TOTAL_CUSTOM_HEADERS_BYTES);
+
+    const mbRes = parseMailboxAddr(mailbox);
+    const toRes = parseAddrSpec("peer@partner.example");
+    expect(mbRes.ok && toRes.ok).toBe(true);
+    if (!mbRes.ok || !toRes.ok) return;
+
+    const reqBundle = await signHttpRequestMlDsa65({
+      method: "POST",
+      url: `https://api.agents.multimail.dev/v2/mailboxes/${encodeURIComponent(mailbox)}/messages`,
+      body: utf8Encode("{}"),
+      keyPair: agent.mldsaKeyPair,
+      created: baseTime,
+      expires: baseTime + 120,
+      nonce: "budget-http-nonce-1",
+      agentDidHeader: agent.did,
+      sessionId: "sess-budget",
+    });
+    const authRes = await verifyHttpRequestSignature(reqBundle.request, {
+      keyResolver: {
+        async resolve(kid, claimedDid, now) {
+          const r = await resolveDidAuthenticationKey(claimedDid, kid, resolver, now);
+          if (!r.ok) {
+            return { ok: false as const, error: { code: "KEY_RESOLUTION_FAILED" as const, message: "failed" } };
+          }
+          return ok(r.value);
+        },
+      },
+      replayChecker: {
+        consumeNonce() {
+          return Promise.resolve(ok(true));
+        },
+      },
+      nowUnixSecs: baseTime,
+    });
+    expect(authRes.ok).toBe(true);
+    if (!authRes.ok) return;
+
+    const ucanCoseRes = await issueDelegationMlDsa65(
+      {
+        iss: agent.did,
+        aud: service.did,
+        sub: agent.did,
+        cmd: "/email/send",
+        pol: [["==", ".from", mailbox]],
+        nonce: Uint8Array.of(9, 9, 9, 9, 9, 9, 9, 9),
+        nbf: baseTime - 30,
+        exp: baseTime + 3600,
+        prf: [],
+      },
+      agent.mldsaKeyPair.privateKey,
+      agent.mldsaKeyPair.rawPublicKey,
+    );
+    expect(ucanCoseRes.ok).toBe(true);
+    if (!ucanCoseRes.ok) return;
+    const verifiedUcan = await verifyDelegationChainV2({
+      leafCoseBytes: ucanCoseRes.value,
+      parentStore: new Map<string, Uint8Array>(),
+      resolveIssuerKey: () => Promise.resolve(agent.mldsaKeyPair.rawPublicKey),
+      trustedRoots: new Set([agent.did]),
+      expectedAudience: service.did,
+      expectedSubject: agent.did,
+      policyCtx: { from: mailbox },
+      nowUnixSecs: baseTime,
+    });
+    expect(verifiedUcan.ok).toBe(true);
+    if (!verifiedUcan.ok) return;
+
+    const received = receiveSendRequest(mbRes.value, utf8Encode("{}"), baseTime);
+    const authenticated = markAuthenticated(received, authRes.value, "session:budget");
+    const dlgVerified = markDelegationVerified(authenticated, verifiedUcan.value, ucanCoseRes.value);
+    const preparedRes = await prepareSendMessage(dlgVerified, {
+      mailDomain: "agents.multimail.dev",
+      to: [toRes.value],
+      cc: [],
+      subject: "Budget check",
+      text: "Body",
+    });
+    expect(preparedRes.ok).toBe(true);
+    if (!preparedRes.ok) return;
+    const prepared = preparedRes.value;
+
+    const preflightFor = (ownerProofHeaders: readonly { name: string; value: string }[]) =>
+      preflightAgentSendHeaders(
+        {
+          agentDid: agent.did,
+          message: prepared.message,
+          delegationCose: prepared.delegationCose,
+          delegationExp: prepared.delegation.payload.exp,
+          agentPkRaw: prepared.delegation.verifiedMlDsa65Pk,
+          ownerProofHeaders,
+        },
+        signerConfig,
+      );
+    const signCleared = async (p: typeof prepared) => {
+      const evaluated = evaluateSendPolicy(p, {
+        sessionTainted: false,
+        allRecipientsAllowlisted: true,
+        withinRateLimit: true,
+      });
+      const cleared = clearPolicyEvaluated(evaluated);
+      if (!cleared.ok) throw new Error(cleared.error.message);
+      const signed = await signServiceClaim(cleared.value, signerConfig);
+      if (!signed.ok) throw new Error(signed.error.message);
+      return signed.value;
+    };
+
+    // (a) No owner headers: pk=1 fits; preflight == signed byte-for-byte.
+    const plainPre = await preflightFor([]);
+    expect(plainPre.ok).toBe(true);
+    if (!plainPre.ok) return;
+    const plainSigned = await signCleared(prepared);
+    expect(plainPre.value.includesPk).toBe(true);
+    expect(plainSigned.includesPk).toBe(true);
+    expect(plainPre.value.totalCustomHeadersBytes).toBe(plainSigned.totalCustomHeadersBytes);
+    expect(measureCustomHeadersBytes(plainSigned.customHeaders)).toBe(plainSigned.totalCustomHeadersBytes);
+
+    // (b) 1-hop X-MM-Delegation (3 signatures): pk=0 fits; preflight == signed byte-for-byte.
+    const leaf = await signDelegationV1(
+      {
+        version: DELEGATION_V1_VERSION,
+        id: "01JQX7W3K9M2N4P5Q6R7S8B001",
+        issuer: owner.did,
+        subject: agent.did,
+        scopes: [{ capability: `email:send:${mailbox}`, requires_approval: true }],
+        not_before: baseTime - 60,
+        expires_at: baseTime + 3600,
+      },
+      owner.mldsaKeyPair.privateKey,
+      owner.mldsaKeyPair.rawPublicKey,
+    );
+    expect(leaf.ok).toBe(true);
+    if (!leaf.ok) return;
+    const dlg1Hop = await encodeOwnerDelegationHeadersV1(leaf.value, []);
+    expect(dlg1Hop.ok).toBe(true);
+    if (!dlg1Hop.ok) return;
+    const oneHopPre = await preflightFor(dlg1Hop.value.headers);
+    expect(oneHopPre.ok).toBe(true);
+    if (!oneHopPre.ok) return;
+    const leafDigest = await computeDelegationDigestV1(leaf.value);
+    const oneHopSigned = await signCleared(
+      attachOwnerProofToPrepared(prepared, {
+        ownerProofHeaders: dlg1Hop.value.headers,
+        ownerDelegation: { leaf: leaf.value, parents: [], ownerDid: owner.did, leafDigest },
+      }),
+    );
+    expect(oneHopPre.value.includesPk).toBe(false);
+    expect(oneHopSigned.includesPk).toBe(false);
+    expect(oneHopPre.value.totalCustomHeadersBytes).toBe(oneHopSigned.totalCustomHeadersBytes);
+    expect(oneHopSigned.totalCustomHeadersBytes).toBeLessThanOrEqual(CF_MAX_TOTAL_CUSTOM_HEADERS_BYTES);
+
+    // (c) 1-hop + attached X-MM-Approval (4 signatures) -> 422, never fits.
+    const approval = await signApprovalV1(
+      {
+        version: APPROVAL_V1_VERSION,
+        id: "01JQX7Y8A1B2C3D4E5F6G7B001",
+        owner_did: owner.did,
+        agent_did: agent.did,
+        delegation_digest: leafDigest,
+        action_kind: EMAIL_SEND_ACTION_KIND_V1,
+        action_digest: prepared.message.emailActionDigest,
+        issued_at: baseTime - 10,
+        expires_at: baseTime + 600,
+        nonce: "budget_attach_nonce_000000001",
+      },
+      owner.mldsaKeyPair.privateKey,
+      owner.mldsaKeyPair.rawPublicKey,
+    );
+    expect(approval.ok).toBe(true);
+    if (!approval.ok) return;
+    const appHdrs = await encodeOwnerApprovalHeadersV1(approval.value);
+    expect(appHdrs.ok).toBe(true);
+    if (!appHdrs.ok) return;
+    // The approval headers alone dwarf the headroom left by a 1-hop send.
+    const headroom = CF_MAX_TOTAL_CUSTOM_HEADERS_BYTES - oneHopSigned.totalCustomHeadersBytes;
+    expect(appHdrs.value.headerBytes).toBeGreaterThan(headroom);
+    const attachPre = await preflightFor([...dlg1Hop.value.headers, ...appHdrs.value.headers]);
+    expect(attachPre.ok).toBe(false);
+    if (attachPre.ok) return;
+    expect(attachPre.error.code).toBe("HEADER_BUDGET_EXCEEDED");
+    expect(attachPre.error.httpStatus).toBe(422);
+
+    // (d) 2-hop X-MM-Delegation (4 signatures) -> 422, never fits.
+    const root = await signDelegationV1(
+      {
+        version: DELEGATION_V1_VERSION,
+        id: "01JQX7W3K9M2N4P5Q6R7S8B002",
+        issuer: owner.did,
+        subject: mid.did,
+        scopes: [{ capability: `email:send:${mailbox}`, requires_approval: false }],
+        not_before: baseTime - 60,
+        expires_at: baseTime + 3600,
+      },
+      owner.mldsaKeyPair.privateKey,
+    );
+    expect(root.ok).toBe(true);
+    if (!root.ok) return;
+    const leaf2 = await signDelegationV1(
+      {
+        version: DELEGATION_V1_VERSION,
+        id: "01JQX7W3K9M2N4P5Q6R7S8B003",
+        issuer: mid.did,
+        subject: agent.did,
+        scopes: [{ capability: `email:send:${mailbox}`, requires_approval: false }],
+        not_before: baseTime - 30,
+        expires_at: baseTime + 1800,
+        prf: await computeDelegationDigestV1(root.value),
+      },
+      mid.mldsaKeyPair.privateKey,
+    );
+    expect(leaf2.ok).toBe(true);
+    if (!leaf2.ok) return;
+    const dlg2Hop = await encodeOwnerDelegationHeadersV1(leaf2.value, [root.value]);
+    expect(dlg2Hop.ok).toBe(true);
+    if (!dlg2Hop.ok) return;
+    const twoHopPre = await preflightFor(dlg2Hop.value.headers);
+    expect(twoHopPre.ok).toBe(false);
+    if (twoHopPre.ok) return;
+    expect(twoHopPre.error.code).toBe("HEADER_BUDGET_EXCEEDED");
+    expect(twoHopPre.error.httpStatus).toBe(422);
+  });
+
+  it("pre-send header budget: 422 HEADER_BUDGET_EXCEEDED burns neither the owner approval nonce nor the rate token; retry with the same approval succeeds and a later replay returns 409", async () => {
+    const seed = makeSeedHex(0x6a);
+    const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seed.bytes);
+    const owner = await buildWebvhIdentity("owner.example.com:budget-retry");
+    const agent = await buildWebvhIdentity("directory.layr0.dev:agents:budget-retry");
+
+    // Two tokens per hour: if either 422 below spent one, the accepted retry plus the
+    // replay probe could not both reach the nonce check.
+    await seedSendConfig(env.CONFIG_DB, {
+      mailbox,
+      ownerDid: owner.did,
+      ownerEmail,
+      agentDid: agent.did,
+      allowlist: [{ pattern: ownerEmail, kind: "address" }],
+      maxSendsPerHour: 2,
+      maxSendsPerDay: 10,
+      nowUnixSecs: baseTime,
+    });
+
+    const transport = new SpyOutboundTransport();
+    const resolver = makeResolverFromIdentities([service, owner, agent]);
+    const handler = createCoreHandler({
+      didResolver: resolver,
+      mailboxReader: new InMemoryMailboxReader(),
+      outboundTransport: transport,
+      serviceDid: service.did,
+      trustedDelegationRoots: new Set([owner.did]),
+      serviceSeedSecret: seed.hex,
+      approvalHmacSecret: TEST_HMAC_SECRET,
+      nowUnixSecs: () => baseTime,
+    });
+
+    const ownerDlg = await signDelegationV1(
+      {
+        version: DELEGATION_V1_VERSION,
+        id: "01JQX7W3K9M2N4P5Q6R7S8B101",
+        issuer: owner.did,
+        subject: agent.did,
+        scopes: [{ capability: `email:send:${mailbox}`, requires_approval: true }],
+        not_before: baseTime - 60,
+        expires_at: baseTime + 3600,
+      },
+      owner.mldsaKeyPair.privateKey,
+    );
+    expect(ownerDlg.ok).toBe(true);
+    if (!ownerDlg.ok) return;
+
+    const recipient = "external@partner.example";
+    const subject = "Budget Retry";
+    const text = "Owner-approved send that first asked to attach the approval.";
+    const approvalNonce = "budget_retry_nonce_0000000001";
+    const ownerApp = await signApprovalV1(
+      {
+        version: APPROVAL_V1_VERSION,
+        id: "01JQX7Y8A1B2C3D4E5F6G7B101",
+        owner_did: owner.did,
+        agent_did: agent.did,
+        delegation_digest: await computeDelegationDigestV1(ownerDlg.value),
+        action_kind: EMAIL_SEND_ACTION_KIND_V1,
+        action_digest: await computeEmailActionDigestFromPlainText({
+          from: mailbox,
+          to: [recipient],
+          subject,
+          text,
+        }),
+        issued_at: baseTime - 10,
+        expires_at: baseTime + 600,
+        nonce: approvalNonce,
+      },
+      owner.mldsaKeyPair.privateKey,
+    );
+    expect(ownerApp.ok).toBe(true);
+    if (!ownerApp.ok) return;
+
+    const ucanB64 = await issueTestUcanB64({
+      agentDid: agent.did,
+      serviceDid: service.did,
+      mailbox,
+      keyPair: agent.mldsaKeyPair,
+      now: baseTime,
+    });
+
+    let seq = 0;
+    const send = async (extra: Record<string, unknown>): Promise<Response> => {
+      seq += 1;
+      const req = await signHttpRequestMlDsa65({
+        method: "POST",
+        url: `https://api.agents.multimail.dev/v2/mailboxes/${encodeURIComponent(mailbox)}/messages`,
+        body: utf8Encode(
+          JSON.stringify({
+            to: [recipient],
+            subject,
+            text,
+            delegation: ucanB64,
+            owner_delegation: { leaf: ownerDlg.value },
+            owner_approval: ownerApp.value,
+            ...extra,
+          }),
+        ),
+        keyPair: agent.mldsaKeyPair,
+        created: baseTime,
+        expires: baseTime + 120,
+        nonce: `budget-retry-${seq}`,
+        agentDidHeader: agent.did,
+        sessionId: "sess-budget-retry",
+      });
+      return handler.fetch(req.request, env);
+    };
+    const nonceRow = () =>
+      env.CONFIG_DB
+        .prepare("SELECT nonce FROM owner_approval_nonces WHERE owner_did = ?1 AND nonce = ?2")
+        .bind(owner.did, approvalNonce)
+        .first();
+
+    // 1. Attach requested twice: 422 each time, nothing burned, nothing sent.
+    for (let i = 0; i < 2; i += 1) {
+      const r = await send({ attach_owner_approval: true });
+      expect(r.status).toBe(422);
+      expect((await parseJsonObject(r))["error"]).toBe("HEADER_BUDGET_EXCEEDED");
+    }
+    expect(await nonceRow()).toBeNull();
+    expect(transport.sent).toHaveLength(0);
+
+    // 2. Same approval without attachment: accepted, nonce consumed exactly now.
+    const okResp = await send({ attach_owner_approval: false });
+    expect(okResp.status).toBe(202);
+    const okJson = await parseJsonObject(okResp);
+    expect(okJson["owner_approval_verified"]).toBe(true);
+    expect(okJson["owner_approval_id"]).toBe("01JQX7Y8A1B2C3D4E5F6G7B101");
+    expect(transport.sent).toHaveLength(1);
+    expect(hasAnyOwnerApprovalHeader(transport.sent[0]?.customHeaders ?? [])).toBe(false);
+    expect(hasAnyOwnerDelegationHeader(transport.sent[0]?.customHeaders ?? [])).toBe(true);
+    expect(await nonceRow()).not.toBeNull();
+
+    // 3. Replaying the consumed approval on a different message is still 409.
+    const replay = await send({ in_reply_to: "<other-thread@example.com>" });
+    expect(replay.status).toBe(409);
+    const replayJson = await parseJsonObject(replay);
+    expect(replayJson["error"]).toBe("APPROVAL_NONCE_REPLAYED");
+    expect(replayJson["reason"]).toBe("REPLAYED_NONCE");
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it("pre-send transport check: 503 TRANSPORT_UNAVAILABLE burns neither the owner approval nonce nor the rate token; retry once transport is available succeeds", async () => {
+    const seed = makeSeedHex(0x6b);
+    const service = await buildWebvhIdentityFromSeed("agents.multimail.dev:service", seed.bytes);
+    const owner = await buildWebvhIdentity("owner.example.com:no-transport");
+    const agent = await buildWebvhIdentity("directory.layr0.dev:agents:no-transport");
+
+    // One token per hour: a burned token on the 503 would turn the retry into 429.
+    await seedSendConfig(env.CONFIG_DB, {
+      mailbox,
+      ownerDid: owner.did,
+      ownerEmail,
+      agentDid: agent.did,
+      allowlist: [{ pattern: ownerEmail, kind: "address" }],
+      maxSendsPerHour: 1,
+      maxSendsPerDay: 10,
+      nowUnixSecs: baseTime,
+    });
+
+    const resolver = makeResolverFromIdentities([service, owner, agent]);
+    const baseOverrides = {
+      didResolver: resolver,
+      mailboxReader: new InMemoryMailboxReader(),
+      serviceDid: service.did,
+      trustedDelegationRoots: new Set([owner.did]),
+      serviceSeedSecret: seed.hex,
+      approvalHmacSecret: TEST_HMAC_SECRET,
+      nowUnixSecs: () => baseTime,
+    };
+    // No override and no SEND_EMAIL binding -> deps.outboundTransport === undefined.
+    const noTransportHandler = createCoreHandler(baseOverrides);
+    const envNoTransport: CoreEnv = { ...env, SEND_EMAIL: undefined };
+    const transport = new SpyOutboundTransport();
+    const handler = createCoreHandler({ ...baseOverrides, outboundTransport: transport });
+
+    const ownerDlg = await signDelegationV1(
+      {
+        version: DELEGATION_V1_VERSION,
+        id: "01JQX7W3K9M2N4P5Q6R7S8B201",
+        issuer: owner.did,
+        subject: agent.did,
+        scopes: [{ capability: `email:send:${mailbox}`, requires_approval: true }],
+        not_before: baseTime - 60,
+        expires_at: baseTime + 3600,
+      },
+      owner.mldsaKeyPair.privateKey,
+    );
+    expect(ownerDlg.ok).toBe(true);
+    if (!ownerDlg.ok) return;
+
+    const recipient = "external@partner.example";
+    const subject = "Transport Retry";
+    const text = "Owner-approved send retried after transport recovers.";
+    const approvalNonce = "no_transport_nonce_000000001";
+    const ownerApp = await signApprovalV1(
+      {
+        version: APPROVAL_V1_VERSION,
+        id: "01JQX7Y8A1B2C3D4E5F6G7B201",
+        owner_did: owner.did,
+        agent_did: agent.did,
+        delegation_digest: await computeDelegationDigestV1(ownerDlg.value),
+        action_kind: EMAIL_SEND_ACTION_KIND_V1,
+        action_digest: await computeEmailActionDigestFromPlainText({
+          from: mailbox,
+          to: [recipient],
+          subject,
+          text,
+        }),
+        issued_at: baseTime - 10,
+        expires_at: baseTime + 600,
+        nonce: approvalNonce,
+      },
+      owner.mldsaKeyPair.privateKey,
+    );
+    expect(ownerApp.ok).toBe(true);
+    if (!ownerApp.ok) return;
+
+    const body = utf8Encode(
+      JSON.stringify({
+        to: [recipient],
+        subject,
+        text,
+        delegation: await issueTestUcanB64({
+          agentDid: agent.did,
+          serviceDid: service.did,
+          mailbox,
+          keyPair: agent.mldsaKeyPair,
+          now: baseTime,
+        }),
+        owner_delegation: { leaf: ownerDlg.value },
+        owner_approval: ownerApp.value,
+      }),
+    );
+    const signedReq = (nonce: string) =>
+      signHttpRequestMlDsa65({
+        method: "POST",
+        url: `https://api.agents.multimail.dev/v2/mailboxes/${encodeURIComponent(mailbox)}/messages`,
+        body,
+        keyPair: agent.mldsaKeyPair,
+        created: baseTime,
+        expires: baseTime + 120,
+        nonce,
+        agentDidHeader: agent.did,
+        sessionId: "sess-no-transport",
+      });
+
+    const r1 = await noTransportHandler.fetch((await signedReq("no-transport-1")).request, envNoTransport);
+    expect(r1.status).toBe(503);
+    expect((await parseJsonObject(r1))["error"]).toBe("TRANSPORT_UNAVAILABLE");
+    const nonceAfter503 = await env.CONFIG_DB
+      .prepare("SELECT nonce FROM owner_approval_nonces WHERE owner_did = ?1 AND nonce = ?2")
+      .bind(owner.did, approvalNonce)
+      .first();
+    expect(nonceAfter503).toBeNull();
+
+    const r2 = await handler.fetch((await signedReq("no-transport-2")).request, env);
+    expect(r2.status).toBe(202);
+    const json2 = await parseJsonObject(r2);
+    expect(json2["status"]).toBe("accepted");
+    expect(json2["owner_approval_verified"]).toBe(true);
     expect(transport.sent).toHaveLength(1);
   });
 });

@@ -42,6 +42,7 @@ import {
   type CborValue,
 } from "./cbor.ts";
 import {
+  measureCoseSign1MlDsa65Bytes,
   parseCoseSign1,
   signCoseSign1MlDsa65,
   TYP_LAYR0_MM_SERVICE,
@@ -497,6 +498,29 @@ export async function signServiceClaimMlDsa65(
     return err({ code: "SERVICE_CLAIM_INVALID", message: signed.error.message });
   }
   return ok(signed.value);
+}
+
+/**
+ * Exact byte length of the `COSE_Sign1` that `signServiceClaimMlDsa65(claim, ·, publicKeyRaw)`
+ * produces, computed without signing (see `measureCoseSign1MlDsa65Bytes`).
+ */
+export async function measureServiceClaimCoseBytes(
+  claim: ServiceClaimPayload,
+  publicKeyRaw: Uint8Array,
+): Promise<Result<number, ProofError>> {
+  const encoded = encodeServiceClaimCbor(claim);
+  if (!encoded.ok) {
+    return encoded;
+  }
+  const measured = await measureCoseSign1MlDsa65Bytes(
+    publicKeyRaw,
+    TYP_LAYR0_MM_SERVICE,
+    encoded.value,
+  );
+  if (!measured.ok) {
+    return err({ code: "SERVICE_CLAIM_INVALID", message: measured.error.message });
+  }
+  return ok(measured.value);
 }
 
 // ---------------------------------------------------------------------------
