@@ -40,7 +40,12 @@ import {
   type ApprovalTokenAction,
   type ConsumedOwnerApprovalV1,
 } from "../../policy/approval.ts";
-import { base64UrlDecodeNoPad, utf8ByteLength, utf8DecodeStrict } from "../../proof/bytes.ts";
+import {
+  base64UrlDecodeNoPad,
+  constantTimeStringEqual,
+  utf8ByteLength,
+  utf8DecodeStrict,
+} from "../../proof/bytes.ts";
 import {
   isCapabilitySubsetOf,
   verifyDelegationChainV2,
@@ -2166,7 +2171,7 @@ export async function handleConfirmApproval(
 
   // If caller supplied a prepared_digest, enforce exact match BEFORE consuming.
   const expectedDigest = tokInput.value.suppliedDigest ?? approval.preparedDigest;
-  if (expectedDigest !== approval.preparedDigest) {
+  if (!constantTimeStringEqual(expectedDigest, approval.preparedDigest)) {
     return jsonResponse(
       {
         error: "DIGEST_MISMATCH",

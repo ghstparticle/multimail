@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { constantTimeStringEqual } from "../src/proof/bytes.ts";
 
 interface VectorLock {
   readonly repo: string;
@@ -49,7 +50,7 @@ for (const [filename, expectedSha256] of entries) {
   const filePath = join(vectorsDir, filename);
   const bytes = readFileSync(filePath);
   const actualSha256 = createHash("sha256").update(bytes).digest("hex");
-  if (actualSha256 !== expectedSha256) {
+  if (!constantTimeStringEqual(actualSha256, expectedSha256)) {
     errors.push(
       `${filename}: SHA-256 mismatch (expected ${expectedSha256}, actual ${actualSha256})`,
     );

@@ -29,7 +29,7 @@ import {
   base64UrlDecodeNoPad,
   base64UrlEncodeNoPad,
   concatBytes,
-  constantTimeEqual,
+  constantTimeStringEqual,
   hexEncodeLower,
   sha256,
   utf8ByteLength,
@@ -409,10 +409,6 @@ function isPrintableAsciiResource(resource: string): boolean {
     }
   }
   return true;
-}
-
-function constantTimeHexEqual(a: string, b: string): boolean {
-  return constantTimeEqual(utf8Encode(a), utf8Encode(b));
 }
 
 function checkAllowedKeys(
@@ -1682,7 +1678,7 @@ export async function verifyDelegationChain(
         message: `cycle detected: parent store for prf '${current.prf}' resolves to already-visited delegation '${actualParentDigest}'`,
       });
     }
-    if (!constantTimeHexEqual(actualParentDigest, current.prf)) {
+    if (!constantTimeStringEqual(actualParentDigest, current.prf)) {
       return err({
         code: "PARENT_DIGEST_MISMATCH",
         message: `parent delegation digest mismatch for prf '${current.prf}'`,
@@ -1840,7 +1836,7 @@ export async function verifyOwnerApproval(
   }
 
   // 4. Delegation digest binding (constant-time).
-  if (!constantTimeHexEqual(approval.delegation_digest, delegation.leafDigest)) {
+  if (!constantTimeStringEqual(approval.delegation_digest, delegation.leafDigest)) {
     return err({
       code: "DELEGATION_DIGEST_MISMATCH",
       message: "approval.delegation_digest does not match verified leaf delegation digest",
@@ -1854,7 +1850,7 @@ export async function verifyOwnerApproval(
       message: `approval.action_kind '${approval.action_kind}' does not match expected '${input.expectedActionKind}'`,
     });
   }
-  if (!constantTimeHexEqual(approval.action_digest, input.expectedActionDigest)) {
+  if (!constantTimeStringEqual(approval.action_digest, input.expectedActionDigest)) {
     return err({
       code: "ACTION_DIGEST_MISMATCH",
       message: "approval.action_digest does not match expected canonical action digest",

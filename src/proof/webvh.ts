@@ -19,7 +19,14 @@
  */
 
 import { err, ok, type Result } from "../shared/result.ts";
-import { base58Decode, base58Encode, concatBytes, sha256, utf8Encode } from "./bytes.ts";
+import {
+  base58Decode,
+  base58Encode,
+  concatBytes,
+  constantTimeStringEqual,
+  sha256,
+  utf8Encode,
+} from "./bytes.ts";
 import {
   computeSha256MultihashB58,
   decodeEd25519Multikey,
@@ -875,7 +882,11 @@ export async function verifyDidWebvhLog(
           message: `entry 1 requires method '${WEBVH_METHOD_V1}', got '${JSON.stringify(methodVal)}'`,
         });
       }
-      if (paramsVal["scid"] !== parsedTarget.value.scid) {
+      const paramsScid = paramsVal["scid"];
+      if (
+        typeof paramsScid !== "string" ||
+        !constantTimeStringEqual(paramsScid, parsedTarget.value.scid)
+      ) {
         return err({
           code: "SCID_MISMATCH",
           category: "integrity",
@@ -952,7 +963,10 @@ export async function verifyDidWebvhLog(
       });
     }
     const parsedStateDid = parseWebvhDid(stateId);
-    if (!parsedStateDid.ok || parsedStateDid.value.scid !== parsedTarget.value.scid) {
+    if (
+      !parsedStateDid.ok ||
+      !constantTimeStringEqual(parsedStateDid.value.scid, parsedTarget.value.scid)
+    ) {
       return err({
         code: "SCID_MISMATCH",
         category: "integrity",
@@ -990,7 +1004,7 @@ export async function verifyDidWebvhLog(
       };
       const replaced = replaceJsonStrings(prelim, parsedTarget.value.scid, SCID_PLACEHOLDER);
       const computedScid = await computeJcsEntryHash(replaced);
-      if (computedScid !== parsedTarget.value.scid) {
+      if (!constantTimeStringEqual(computedScid, parsedTarget.value.scid)) {
         return err({
           code: "SCID_MISMATCH",
           category: "integrity",
@@ -1006,7 +1020,7 @@ export async function verifyDidWebvhLog(
       versionId: prevVid,
     };
     const computedHash = await computeJcsEntryHash(entryForHash);
-    if (computedHash !== entryHash) {
+    if (!constantTimeStringEqual(computedHash, entryHash)) {
       return err({
         code: "ENTRY_HASH_MISMATCH",
         category: "integrity",

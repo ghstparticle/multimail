@@ -92,22 +92,73 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
 }
 
 /**
- * Constant-time equality over equal-length byte buffers.
+ * Native constant-time compare where the runtime provides one: workerd exposes
+ * the non-standard `crypto.subtle.timingSafeEqual`. Node and Bun do not, so
+ * they use the JS accumulator below. Resolved once at module load.
+ */
+const NATIVE_TIMING_SAFE_EQUAL: ((a: Uint8Array, b: Uint8Array) => boolean) | undefined =
+  "timingSafeEqual" in crypto.subtle
+    ? (a, b) => crypto.subtle.timingSafeEqual(a, b)
+    : undefined;
+
+/**
+ * THE canonical full-length constant-time byte comparison for secrets, MACs,
+ * signatures, tokens, kids, and security-sensitive digests.
+ *
+ * - Byte lengths are compared FIRST; a mismatch returns `false` (never a
+ *   caller-controlled `min(a, b)` prefix compare).
+ * - Zero-length inputs return `false`: an empty expected value is never a
+ *   valid secret, digest, or MAC, so `"" == ""` must not authenticate.
+ * - Equal-length inputs go to native `crypto.subtle.timingSafeEqual` when
+ *   present (workerd); otherwise every byte over the full length is folded
+ *   into one accumulator with no data-dependent early exit.
  */
 export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) {
+  if (a.byteLength !== b.byteLength || a.byteLength === 0) {
     return false;
   }
+  if (NATIVE_TIMING_SAFE_EQUAL !== undefined) {
+    return NATIVE_TIMING_SAFE_EQUAL(a, b);
+  }
   let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    const ba = a[i];
-    const bb = b[i];
-    if (ba === undefined || bb === undefined) {
-      return false;
-    }
-    diff |= ba ^ bb;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
   }
   return diff === 0;
+}
+
+/**
+ * True when `s` is well-formed UTF-16 (no lone surrogates). `TextEncoder`
+ * maps every lone surrogate to U+FFFD, so two different malformed strings can
+ * encode to identical UTF-8 bytes; such strings must never compare equal.
+ */
+function isWellFormedUtf16(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return false;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Constant-time string equality over the exact UTF-8 encodings of `a` and `b`
+ * (byte lengths, not JS UTF-16 `.length`). Rejects empty and malformed
+ * (lone-surrogate) inputs. Use for hex digests, approval ids, and any other
+ * security-sensitive string; never `===` / `!==`.
+ */
+export function constantTimeStringEqual(a: string, b: string): boolean {
+  if (!isWellFormedUtf16(a) || !isWellFormedUtf16(b)) {
+    return false;
+  }
+  return constantTimeEqual(TEXT_ENCODER.encode(a), TEXT_ENCODER.encode(b));
 }
 
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {

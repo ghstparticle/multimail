@@ -3,7 +3,9 @@ set -euo pipefail
 
 # Layer 2/6 CI gate: ban Postmark, API keys, Bearer tokens, legacy @multimail/*,
 # @noble/post-quantum inside production src/, inline eslint-disable comments, and
-# `is VerifiedProof` type-predicate forgery attempts.
+# `is VerifiedProof` type-predicate forgery attempts, and ===/!== comparisons on
+# secrets, tokens, MACs, signatures, kids, nonces, or digests (must use
+# constantTimeEqual / constantTimeStringEqual from src/proof/bytes.ts).
 
 FAIL=0
 
@@ -27,8 +29,12 @@ if grep -RInE '\bis[[:space:]]+VerifiedProof\b' src/ test/; then
   FAIL=1
 fi
 
+if ! bun scripts/check-ct-compare.ts; then
+  FAIL=1
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi
 
-echo "FORBIDDEN PATTERN CHECK PASSED: zero Postmark, API-key, Bearer, @multimail/*, noble-in-src, eslint-disable, or 'is VerifiedProof' matches."
+echo "FORBIDDEN PATTERN CHECK PASSED: zero Postmark, API-key, Bearer, @multimail/*, noble-in-src, eslint-disable, 'is VerifiedProof', or non-constant-time secret/digest comparison matches."

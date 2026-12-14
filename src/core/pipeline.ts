@@ -22,7 +22,7 @@ import { authorize, type AuthorizeContext, type PolicyDecision } from "../policy
 import {
   base64UrlDecodeNoPad,
   base64UrlEncodeNoPad,
-  constantTimeEqual,
+  constantTimeStringEqual,
   hexEncodeLower,
   sha256,
   utf8Encode,
@@ -674,10 +674,7 @@ export function evaluateSendPolicy(
     consumed.mailbox === prepared.mailbox &&
     consumed.verified.agentDid === prepared.auth.agentDid &&
     consumed.verified.actionKind === EMAIL_SEND_ACTION_KIND_V1 &&
-    constantTimeEqual(
-      utf8Encode(consumed.verified.actionDigest),
-      utf8Encode(prepared.message.emailActionDigest),
-    );
+    constantTimeStringEqual(consumed.verified.actionDigest, prepared.message.emailActionDigest);
 
   const context: AuthorizeContext = {
     delegationValid: true,
@@ -752,10 +749,7 @@ export function approveWithOwnerApproval(
     consumed.mailbox !== p.mailbox ||
     consumed.verified.agentDid !== p.auth.agentDid ||
     consumed.verified.actionKind !== EMAIL_SEND_ACTION_KIND_V1 ||
-    !constantTimeEqual(
-      utf8Encode(consumed.verified.actionDigest),
-      utf8Encode(p.message.emailActionDigest),
-    )
+    !constantTimeStringEqual(consumed.verified.actionDigest, p.message.emailActionDigest)
   ) {
     return err({
       code: "DIGEST_MISMATCH",
@@ -793,7 +787,7 @@ export function holdForApproval(
     });
   }
   const p = evaluated.prepared;
-  if (approval.preparedDigest !== p.message.preparedDigest) {
+  if (!constantTimeStringEqual(approval.preparedDigest, p.message.preparedDigest)) {
     return err({
       code: "DIGEST_MISMATCH",
       message: "approval record digest does not match prepared message digest",
@@ -1021,7 +1015,7 @@ export async function restorePendingApproval(
   }
 
   // Re-verify exact digest binding (fail-closed against D1 payload tampering).
-  if (preparedMsgRes.value.preparedDigest !== approval.preparedDigest) {
+  if (!constantTimeStringEqual(preparedMsgRes.value.preparedDigest, approval.preparedDigest)) {
     return err({
       code: "DIGEST_MISMATCH",
       message: "recomputed prepared_digest does not match stored approval prepared_digest",
@@ -1092,7 +1086,7 @@ export function approvePendingSend(
   pending: PendingApprovalSend,
   consumption: { readonly id: Ulid; readonly consumedAt: number; readonly actor: string },
 ): Result<ApprovedSend, PipelineError> {
-  if (consumption.id !== pending.approvalId) {
+  if (!constantTimeStringEqual(consumption.id, pending.approvalId)) {
     return err({ code: "DIGEST_MISMATCH", message: "consumed approval id mismatch" });
   }
   return ok(

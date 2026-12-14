@@ -682,10 +682,10 @@ function splitMultipartParts(
 // Content Magic-Byte Sniffing (never trust declared Content-Type)
 // ---------------------------------------------------------------------------
 
-function startsWithBytes(buf: Uint8Array, sig: readonly number[]): boolean {
-  if (buf.byteLength < sig.length) return false;
-  for (let i = 0; i < sig.length; i += 1) {
-    if (buf[i] !== sig[i]) return false;
+function startsWithBytes(buf: Uint8Array, magic: readonly number[]): boolean {
+  if (buf.byteLength < magic.length) return false;
+  for (let i = 0; i < magic.length; i += 1) {
+    if (buf[i] !== magic[i]) return false;
   }
   return true;
 }

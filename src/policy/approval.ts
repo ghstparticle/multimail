@@ -17,6 +17,7 @@ import {
   base64UrlDecodeNoPad,
   base64UrlEncodeNoPad,
   constantTimeEqual,
+  constantTimeStringEqual,
   utf8Encode,
 } from "../proof/bytes.ts";
 import {
@@ -456,7 +457,7 @@ export async function checkApprovalValidForDigest(
   if (rec.mailbox !== expectedMailbox) {
     return ok(false);
   }
-  if (rec.preparedDigest !== expectedDigest) {
+  if (!constantTimeStringEqual(rec.preparedDigest, expectedDigest)) {
     return ok(false);
   }
   return ok(getApprovalStatus(rec, nowUnixSecs) === "pending");
@@ -504,7 +505,7 @@ export async function consumeApprovalAtomic(
     if (existing === null) {
       return err({ code: "APPROVAL_NOT_FOUND", message: "approval not found" });
     }
-    if (existing.preparedDigest !== expectedDigest) {
+    if (!constantTimeStringEqual(existing.preparedDigest, expectedDigest)) {
       return err({
         code: "DIGEST_MISMATCH",
         message: "approval prepared_digest does not match message digest",
@@ -561,7 +562,7 @@ export async function rejectApprovalAtomic(
     if (existing === null) {
       return err({ code: "APPROVAL_NOT_FOUND", message: "approval not found" });
     }
-    if (existing.preparedDigest !== expectedDigest) {
+    if (!constantTimeStringEqual(existing.preparedDigest, expectedDigest)) {
       return err({
         code: "DIGEST_MISMATCH",
         message: "approval prepared_digest does not match",
